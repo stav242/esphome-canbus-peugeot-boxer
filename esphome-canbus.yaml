@@ -80,7 +80,8 @@ canbus:
               // ==========================================
               if (clean_id == 0x063D4000) {
                 if (x.size() >= 6) {
-                  id(exterior_temp).publish_state((float)x[0] - 84.0f);
+                  // Standard Comfort/Body CAN temperature offset of -128 translates raw byte 153 to a perfect 25 °C
+                  id(exterior_temp).publish_state((float)x[0] - 128.0f);
                   if (x[5] != 254) {
                     id(fuel_level).publish_state((float)x[5] / 2.54f);
                   }
@@ -105,7 +106,9 @@ canbus:
               // ==========================================
               if (clean_id == 0x04394000) {
                 if (x.size() >= 4) {
-                  id(engine_coolant_temp).publish_state((float)x[3] - 40.0f);
+                  // Comfort/Body CAN broadcasts use a standard 128 offset bias instead of OBD-II's 40 offset.
+                  // This maps raw 153 to a perfect ambient temperature of 25 °C.
+                  id(engine_coolant_temp).publish_state((float)x[3] - 128.0f);
                 }
               }
 
@@ -243,7 +246,8 @@ canbus:
 
               if (clean_id == 0x0E094000) {
                 if (x.size() >= 3) {
-                  int16_t angle_raw = ((int16_t)x[1] << 8) | x[2];
+                  // Swapped to Little Endian order: x[2] is High Byte, x[1] is Low Byte
+                  int16_t angle_raw = ((int16_t)x[2] << 8) | x[1];
                   id(steering_angle).publish_state(angle_raw * 0.1f);
                 }
               }

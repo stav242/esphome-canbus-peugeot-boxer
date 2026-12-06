@@ -2,6 +2,8 @@ substitutions:
   name: "esphome-canbus"
   friendly_name: ESPHome CANbus
   builtin_led_pin: "GPIO2"
+  # Set to 0.0 to display the true internal NBC mileage rather than the adjusted cluster mileage
+  odometer_offset: "0.0"
 
 esphome:
   name: ${name}
@@ -55,24 +57,36 @@ canbus:
     rx_pin: GPIO21
     bit_rate: 50kbps
     can_id: 0x0
+    use_extended_id: true
     on_frame:
+      # ==========================================
+      # EXTENDED FRAMES (29-BIT — X290 B-CAN 50kbps)
+      # ==========================================
       - can_id: 0x0
         can_id_mask: 0x0
         use_extended_id: true
         then:
           - lambda: |-
               uint32_t clean_id = can_id & 0x1FFFFFFF;
-              
+
+              // Helper lambdas: only publish binary/text sensors on actual state change
+              auto pub_bin = [](auto *s, bool v) {
+                if (!s->has_state() || s->state != v) s->publish_state(v);
+              };
+              auto pub_txt = [](auto *s, const std::string &v) {
+                if (!s->has_state() || s->state != v) s->publish_state(v);
+              };
+
               // ==========================================
               // 0. LIVE DEBUG FLOODGATE TOGGLE
               // ==========================================
               if (id(debug_log_switch).state) {
-                  ESP_LOGI("raw_bus", "ID: 0x%08X | Len: %d | Data: %02X %02X %02X %02X %02X %02X %02X %02X",
-                           clean_id, x.size(),
-                           x.size() > 0 ? x[0] : 0, x.size() > 1 ? x[1] : 0,
-                           x.size() > 2 ? x[2] : 0, x.size() > 3 ? x[3] : 0,
-                           x.size() > 4 ? x[4] : 0, x.size() > 5 ? x[5] : 0,
-                           x.size() > 6 ? x[6] : 0, x.size() > 7 ? x[7] : 0);
+                ESP_LOGI("raw_bus_ext", "ID: 0x%08lX | Len: %d | Data: %02X %02X %02X %02X %02X %02X %02X %02X",
+                         (unsigned long)clean_id, x.size(),
+                         x.size() > 0 ? x[0] : 0, x.size() > 1 ? x[1] : 0,
+                         x.size() > 2 ? x[2] : 0, x.size() > 3 ? x[3] : 0,
+                         x.size() > 4 ? x[4] : 0, x.size() > 5 ? x[5] : 0,
+                         x.size() > 6 ? x[6] : 0, x.size() > 7 ? x[7] : 0);
               }
 
               // ==========================================
@@ -80,124 +94,129 @@ canbus:
               // ==========================================
               if (clean_id == 0x063D4000) {
                 if (x.size() >= 6) {
-                  // Standard Comfort/Body CAN temperature offset of -128 translates raw byte 153 to a perfect 25 °C
-                  id(exterior_temp).publish_state((float)x[0] - 128.0f);
-                  if (x[5] != 254) {
+                  // X290 B-CAN ambient temp: 0.5°C/bit with -40°C offset (0x00 and 0xFF are invalid sentinels)
+                  if (x[0] != 0x00 && x[0] != 0xFF) {
+                    float amb = ((float)x[0] * 0.5f) - 40.0f;
+                    if (amb > -30.0f && amb < 60.0f) {
+                      id(exterior_temp).publish_state(amb);
+                    }
+                  }
+                  // Fuel level: ignore 0xFE (254) and 0xFF (255) invalid/sleep sentinels
+                  if (x[5] < 0xFE) {
                     id(fuel_level).publish_state((float)x[5] / 2.54f);
                   }
                 }
               }
 
               // ==========================================
-              // 2. ODOMETER
+              // 2. ENGINE THERMALS & THROTTLE
               // ==========================================
-              if (clean_id == 0x1E114024) {
-                if (x.size() >= 5) {
-                  id(flash_can_led).execute();
-                  uint32_t raw_odo = ((uint32_t)x[2] << 16) | ((uint32_t)x[3] << 8) | x[4];
-                  if (raw_odo > 0) {
-                    id(odometer).publish_state(raw_odo);
+              if (clean_id == 0x04394100) {
+                if (x.size() >= 4) {
+                  // Ignore 0x00 (-40°C sleep sentinel) and 0xFF; gate coolant temp on ignition
+                  if (id(ignition_on).state && x[0] != 0x00 && x[0] != 0xFF) {
+                    id(engine_coolant_temp).publish_state((float)x[0] - 40.0f);
+                  }
+                  if (id(ignition_on).state) {
+                    id(throttle_position).publish_state((float)x[3] / 2.55f);
+                  } else if (id(throttle_position).has_state() && id(throttle_position).state != 0.0f) {
+                    id(throttle_position).publish_state(0.0f);
                   }
                 }
               }
 
               // ==========================================
-              // 3. ENGINE THERMALS & THROTTLE
-              // ==========================================
-              if (clean_id == 0x04394000) {
-                if (x.size() >= 4) {
-                  // Comfort/Body CAN broadcasts use a standard 128 offset bias instead of OBD-II's 40 offset.
-                  // This maps raw 153 to a perfect ambient temperature of 25 °C.
-                  id(engine_coolant_temp).publish_state((float)x[3] - 128.0f);
-                }
-              }
-
-              if (clean_id == 0x04394100) {
-                if (x.size() >= 4) {
-                  id(throttle_position).publish_state((float)x[3] / 2.55f);
-                }
-              }
-
-              // ==========================================
-              // 4. CABIN CONTROLS & PEDALS
+              // 3. CABIN CONTROLS, PEDALS & DOORS
               // ==========================================
               if (clean_id == 0x02214000) {
                 if (x.size() >= 4) {
-                  id(indicator_left).publish_state((x[2] & 0x40) == 0x40);
-                  id(indicator_right).publish_state((x[2] & 0x20) == 0x20);
-                  id(brake_pedal).publish_state((x[0] & 0x80) == 0x80);
-                  id(headlights_status).publish_state((x[1] & 0x68) == 0x68);
+                  pub_bin(id(indicator_left), (x[2] & 0x40) == 0x40);
+                  pub_bin(id(indicator_right), (x[2] & 0x20) == 0x20);
+                  pub_bin(id(brake_pedal), (x[0] & 0x80) == 0x80);
+                  pub_bin(id(headlights_status), (x[1] & 0x68) == 0x68);
                 }
               }
 
-              // WIPERS: Uses the bitwise mask operator to clear signal variations cleanly
+              // WIPERS
               if (clean_id == 0x04294001) {
                 if (x.size() >= 4) {
-                  id(wipers_on).publish_state((x[1] & 0x20) == 0x20 || (x[3] & 0x40) == 0x40);
+                  pub_bin(id(wipers_on), (x[1] & 0x20) == 0x20 || (x[3] & 0x40) == 0x40);
                 }
               }
 
+              // DOOR STATUS BUNDLE (preserves combined Front Door + adds separate Driver/Passenger)
               if (clean_id == 0x06214000) {
                 if (x.size() >= 3) {
-                  id(rear_sliding_door_status).publish_state((x[1] & 0x30) == 0x30);
-                  id(rear_doors_status).publish_state((x[1] & 0x40) == 0x40);
-                  id(bonnet_status).publish_state((x[1] & 0x80) == 0x80);
+                  pub_bin(id(front_door_status), (x[1] & 0x03) != 0);
+                  pub_bin(id(passenger_door_status), (x[1] & 0x01) != 0); // Left front (UK passenger)
+                  pub_bin(id(driver_door_status), (x[1] & 0x02) != 0);    // Right front (UK driver)
+                  pub_bin(id(rear_sliding_door_status), (x[1] & 0x30) == 0x30);
+                  pub_bin(id(rear_doors_status), (x[1] & 0x40) == 0x40);
+                  pub_bin(id(bonnet_status), (x[1] & 0x80) == 0x80);
                 }
               }
 
-              // RE-ENGINEERED REVERSE GEAR: Decoded to monitor the physical shift variant stream
+              // REVERSE GEAR
               if (clean_id == 0x06314018) {
                 if (x.size() >= 1) {
-                  id(reverse_gear).publish_state(x[0] == 0x03);
+                  pub_bin(id(reverse_gear), x[0] == 0x03);
                 }
               }
 
-              // Handbrake & Dash Power Core State Line
+              // HANDBRAKE & IGNITION
               if (clean_id == 0x06314000) {
                 if (x.size() >= 7) {
-                  id(parking_brake).publish_state((x[0] & 0x20) == 0x20);
-                  id(ignition_on).publish_state((x[6] & 0x40) == 0x40);
+                  pub_bin(id(parking_brake), (x[0] & 0x20) == 0x20);
+                  pub_bin(id(ignition_on), (x[6] & 0x40) == 0x40);
                 }
               }
 
-              // Mechanical Key Insertion Barrel Line Only
+              // MECHANICAL KEY BARREL
               if (clean_id == 0x06314003) {
                 if (x.size() >= 5) {
-                  id(raw_key_trigger).publish_state(x[0] == 0xA2 || (x[4] & 0x80) == 0x80);
+                  pub_bin(id(raw_key_trigger), x[0] == 0xA2 || (x[4] & 0x80) == 0x80);
                 }
               }
 
               // ==========================================
-              // 5. SECURITY & STEERING WHEEL MEDIA
+              // 4. SECURITY & STEERING WHEEL MEDIA
               // ==========================================
               if (clean_id == 0x02294000) {
                 if (x.size() >= 7) {
-                  bool fob_lock = (x[5] & 0x80) == 0x80;
-                  id(fob_lock_doors_button).publish_state(fob_lock);
-                  if (fob_lock) id(door_status).publish_state("locked");
-                  if ((x[5] & 0x08) == 0x08) id(door_status).publish_state("unlocked");
-                  if ((x[6] & 0x80) == 0x80) id(door_status).publish_state("unlocked");
-                  if ((x[5] & 0x40) == 0x40) id(door_status).publish_state("deadlocked");
+                  // Consistent X290 Fob mapping: 0x80=Lock, 0x08=Unlock Front, 0x40=Deadlock, x[6]&0x80=Unlock Rear
+                  bool is_lock = (x[5] & 0x80) == 0x80;
+                  bool is_unlock_front = (x[5] & 0x08) == 0x08;
+                  bool is_deadlock = (x[5] & 0x40) == 0x40;
+                  bool is_unlock_rear = (x[6] & 0x80) == 0x80;
+
+                  pub_bin(id(fob_lock_doors_button), is_lock);
+                  pub_bin(id(fob_lock_button), is_lock);
+                  pub_bin(id(fob_unlock_front_doors), is_unlock_front);
+                  pub_bin(id(fob_unlock_rear_doors), is_unlock_rear);
+                  pub_bin(id(fob_deadlock_button), is_deadlock);
+
+                  if (is_deadlock) pub_txt(id(door_status), "deadlocked");
+                  else if (is_lock) pub_txt(id(door_status), "locked");
+                  else if (is_unlock_front || is_unlock_rear) pub_txt(id(door_status), "unlocked");
                 }
               }
 
               if (clean_id == 0x06284000) {
                 if (x.size() >= 2) {
-                  id(sw_vol_up).publish_state((x[0] & 0x80) == 0x80);
-                  id(sw_vol_down).publish_state((x[0] & 0x40) == 0x40);
-                  id(sw_mute).publish_state((x[0] & 0x20) == 0x20);
-                  
-                  id(sw_next_track).publish_state((x[0] & 0x02) == 0x02 || (x[0] & 0x10) == 0x10);
-                  id(sw_prev_track).publish_state((x[0] & 0x01) == 0x01 || (x[0] & 0x08) == 0x08);
-                  id(sw_src).publish_state((x[1] & 0x40) == 0x40);
-                  id(sw_phone_answer).publish_state((x[1] & 0x02) == 0x02 || (x[1] & 0x20) == 0x20);
-                  id(sw_phone_hangup).publish_state((x[1] & 0x01) == 0x01 || (x[1] & 0x10) == 0x10);
-                  id(sw_voice_command).publish_state((x[1] & 0x08) == 0x08);
+                  pub_bin(id(sw_vol_up), (x[0] & 0x80) == 0x80);
+                  pub_bin(id(sw_vol_down), (x[0] & 0x40) == 0x40);
+                  pub_bin(id(sw_mute), (x[0] & 0x20) == 0x20);
+                  pub_bin(id(sw_next_track), (x[0] & 0x02) == 0x02 || (x[0] & 0x10) == 0x10);
+                  pub_bin(id(sw_prev_track), (x[0] & 0x01) == 0x01 || (x[0] & 0x08) == 0x08);
+                  pub_bin(id(sw_src), (x[1] & 0x40) == 0x40);
+                  pub_bin(id(sw_phone_answer), (x[1] & 0x02) == 0x02 || (x[1] & 0x20) == 0x20);
+                  pub_bin(id(sw_phone_hangup), (x[1] & 0x01) == 0x01 || (x[1] & 0x10) == 0x10);
+                  pub_bin(id(sw_voice_command), (x[1] & 0x08) == 0x08);
                 }
               }
 
               // ==========================================
-              // 6. IDENTIFICATION & TIME STRINGS
+              // 5. IDENTIFICATION & TIME STRINGS
               // ==========================================
               if (clean_id == 0x0C214003) {
                 if (x.size() >= 6) {
@@ -205,50 +224,85 @@ canbus:
                   snprintf(date_str, sizeof(date_str), "%02X/%02X/%02X%02X", x[2], x[3], x[4], x[5]);
                   char time_str[6];
                   snprintf(time_str, sizeof(time_str), "%02X:%02X", x[0], x[1]);
-                  id(can_bus_date).publish_state(date_str);
-                  id(can_bus_time).publish_state(time_str);
+                  pub_txt(id(can_bus_date), date_str);
+                  pub_txt(id(can_bus_time), time_str);
                 }
               }
 
+              // Properly indexed multi-frame VIN (prevents repeating a single 7-byte chunk)
               if (clean_id == 0x03254000) {
-                static char vin_str_buffer[18];
-                static uint8_t vin_bytes_collected = 0;
+                static char vin_parts[18] = {0};
+                static uint8_t parts_mask = 0;
                 if (x.size() > 1) {
-                  for (size_t i = 1; i < x.size(); ++i) {
-                    if (vin_bytes_collected < 17) {
+                  uint8_t idx = x[0];
+                  if (idx <= 2) {
+                    size_t base = idx * 7;
+                    for (size_t i = 1; i < x.size() && (base + i - 1) < 17; ++i) {
                       char ch = (char)x[i];
-                      if (isprint(ch)) vin_str_buffer[vin_bytes_collected++] = ch;
+                      vin_parts[base + i - 1] = isprint((unsigned char)ch) ? ch : '?';
                     }
+                    parts_mask |= (1 << idx);
+                    if (parts_mask == 0x07) {
+                      vin_parts[17] = '\0';
+                      pub_txt(id(vehicle_vin), vin_parts);
+                    }
+                  } else {
+                    // Fallback: single-frame 7-char short VIS serial (no repetition)
+                    char short_vin[8] = {0};
+                    size_t n = 0;
+                    for (size_t i = 1; i < x.size() && n < 7; ++i) {
+                      char ch = (char)x[i];
+                      if (isprint((unsigned char)ch)) short_vin[n++] = ch;
+                    }
+                    short_vin[n] = '\0';
+                    if (n >= 5) pub_txt(id(vehicle_vin), short_vin);
                   }
-                }
-                if (vin_bytes_collected >= 17) {
-                  vin_str_buffer[17] = '\0';
-                  id(vehicle_vin).publish_state(vin_str_buffer);
-                  vin_bytes_collected = 0;
                 }
               }
 
               // ==========================================
-              // 7. CABIN INDICATOR WARNINGS & SAS
+              // 6. CABIN INDICATOR WARNINGS & SAS
               // ==========================================
               if (clean_id == 0x0621401A) {
                 if (x.size() >= 3) {
-                  id(seatbelt_warning).publish_state((x[2] & 0x01) == 0x01);
+                  pub_bin(id(seatbelt_warning), (x[2] & 0x01) == 0x01);
                 }
               }
 
               if (clean_id == 0x06254000) {
-                if (x.size() >= 3) {
-                  id(low_oil_level_warning).publish_state((x[1] & 0x01) == 0x01);
-                  id(washer_fluid_low_warning).publish_state((x[2] & 0x02) == 0x02);
+                if (x.size() >= 3 && id(ignition_on).state) {
+                  // Only trust oil/washer warning bits while ignition is ON
+                  pub_bin(id(low_oil_level_warning), (x[1] & 0x01) == 0x01);
+                  pub_bin(id(washer_fluid_low_warning), (x[2] & 0x02) == 0x02);
                 }
               }
 
               if (clean_id == 0x0E094000) {
                 if (x.size() >= 3) {
-                  // Swapped to Little Endian order: x[2] is High Byte, x[1] is Low Byte
                   int16_t angle_raw = ((int16_t)x[2] << 8) | x[1];
                   id(steering_angle).publish_state(angle_raw * 0.1f);
+                }
+              }
+
+              // ==========================================
+              // 7. ENGINE OIL LEVEL & ODOMETER
+              // ==========================================
+              if (clean_id == 0x0C054003) {
+                if (x.size() >= 4) {
+                  // Publish raw diagnostic byte + oil level only while ignition is ON
+                  if (id(ignition_on).state) {
+                    id(engine_oil_level_raw).publish_state((float)x[0]);
+                    id(engine_oil_level).publish_state((float)x[0] / 2.55f);
+                  }
+
+                  // Odometer: ((B1 & 0x0F) * 65536) + (B2 * 256) + B3 (km -> miles)
+                  // Guard against zero/corrupt sleep frames so total_increasing utility meters stay clean
+                  uint32_t odo_km = ((x[1] & 0x0F) * 65536) + (x[2] * 256) + x[3];
+                  if (odo_km > 100 && odo_km < 999999) {
+                    float odo_mi = odo_km * 0.621371f;
+                    id(raw_nbc_odometer).publish_state(odo_mi);
+                    id(odometer).publish_state(odo_mi - ${odometer_offset});
+                  }
                 }
               }
 
@@ -263,18 +317,59 @@ switch:
 
 sensor:
   - platform: template
+    name: "Engine Oil Level"
+    id: engine_oil_level
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    icon: "mdi:oil-level"
+    filters:
+      - delta: 0.5
+      - throttle: 30s
+
+  - platform: template
+    name: "Engine Oil Level Raw"
+    id: engine_oil_level_raw
+    accuracy_decimals: 0
+    entity_category: "diagnostic"
+    icon: "mdi:oil-level"
+    filters:
+      - delta: 1.0
+      - throttle: 30s
+
+  - platform: template
     name: "Fuel Level"
     id: fuel_level
     unit_of_measurement: "%"
     accuracy_decimals: 1
     icon: "mdi:gas-station"
+    filters:
+      - delta: 0.5
+      - throttle: 15s
 
   - platform: template
-    name: "Odometer"
+    name: "Dashboard Odometer"
     id: odometer
     unit_of_measurement: "mi"
-    accuracy_decimals: 0
+    accuracy_decimals: 1
     icon: "mdi:counter"
+    device_class: distance
+    state_class: total_increasing
+    filters:
+      - delta: 0.05
+      - throttle: 5s
+
+  - platform: template
+    name: "Raw NBC Odometer (Internal)"
+    id: raw_nbc_odometer
+    unit_of_measurement: "mi"
+    accuracy_decimals: 1
+    entity_category: "diagnostic"
+    icon: "mdi:counter"
+    device_class: distance
+    state_class: total_increasing
+    filters:
+      - delta: 0.05
+      - throttle: 5s
 
   - platform: template
     name: "Exterior Temp"
@@ -282,6 +377,10 @@ sensor:
     unit_of_measurement: "°C"
     accuracy_decimals: 1
     device_class: "temperature"
+    state_class: "measurement"
+    filters:
+      - delta: 0.5
+      - throttle: 30s
 
   - platform: template
     name: "Engine Coolant Temp"
@@ -289,6 +388,10 @@ sensor:
     unit_of_measurement: "°C"
     accuracy_decimals: 0
     device_class: "temperature"
+    state_class: "measurement"
+    filters:
+      - delta: 1.0
+      - throttle: 5s
 
   - platform: template
     name: "Throttle Position"
@@ -296,6 +399,9 @@ sensor:
     unit_of_measurement: "%"
     accuracy_decimals: 1
     icon: "mdi:angle-acute"
+    filters:
+      - delta: 1.0
+      - throttle: 1s
 
   - platform: template
     name: "Steering Angle"
@@ -303,17 +409,21 @@ sensor:
     unit_of_measurement: "°"
     accuracy_decimals: 1
     icon: "mdi:steering"
+    filters:
+      - delta: 1.0
+      - throttle: 1s
 
   - platform: wifi_signal
     name: "WiFi Signal dB"
     id: wifi_signal_db
     update_interval: 60s
     entity_category: "diagnostic"
-    unit_of_measurement: "dB"
+    unit_of_measurement: "dBm"
 
   - platform: copy
     source_id: wifi_signal_db
     name: "WiFi Signal Percent"
+    device_class: ""
     filters:
       - lambda: return min(max(2 * (x + 100.0), 0.0), 100.0);
     unit_of_measurement: "%"
@@ -335,11 +445,7 @@ binary_sensor:
     device_class: presence
     icon: "mdi:key-variant"
     lambda: |-
-      if (id(raw_key_trigger).state || id(ignition_on).state) {
-        return true;
-      } else {
-        return false;
-      }
+      return id(raw_key_trigger).state || id(ignition_on).state;
 
   - platform: template
     name: "Ignition On"
@@ -349,17 +455,32 @@ binary_sensor:
   - platform: template
     name: "Parking Brake"
     id: parking_brake
-    device_class: problem
+    icon: "mdi:car-brake-parking"
 
   - platform: template
     name: "Brake Pedal"
     id: brake_pedal
-    device_class: problem
+    icon: "mdi:car-brake-hold"
 
   - platform: template
     name: "Reverse Gear"
     id: reverse_gear
     device_class: motion
+
+  - platform: template
+    name: "Front Door Status"
+    id: front_door_status
+    device_class: door
+
+  - platform: template
+    name: "Driver Door Status"
+    id: driver_door_status
+    device_class: door
+
+  - platform: template
+    name: "Passenger Door Status"
+    id: passenger_door_status
+    device_class: door
 
   - platform: template
     name: "Rear Doors Status"
@@ -406,7 +527,7 @@ binary_sensor:
     name: "Low Oil Level Warning"
     id: low_oil_level_warning
     device_class: problem
-    icon: "mdi:oil"
+    icon: "mdi:oil-alert"
 
   - platform: template
     name: "Windscreen Washer Fluid Low"
@@ -420,15 +541,32 @@ binary_sensor:
     device_class: light
     icon: "mdi:triangle-outline"
     lambda: |-
-      if (id(indicator_left).state && id(indicator_right).state) {
-        return true;
-      } else {
-        return false;
-      }
+      return id(indicator_left).state && id(indicator_right).state;
 
   - platform: template
     name: "Fob Lock Doors Button"
     id: fob_lock_doors_button
+    device_class: power
+
+  - platform: template
+    name: "Fob Unlock Front Doors"
+    id: fob_unlock_front_doors
+    device_class: power
+
+  - platform: template
+    name: "Fob Lock Button"
+    id: fob_lock_button
+    device_class: power
+
+  - platform: template
+    name: "Fob Unlock Rear Doors"
+    id: fob_unlock_rear_doors
+    device_class: power
+
+  - platform: template
+    name: "Fob Deadlock Button"
+    id: fob_deadlock_button
+    device_class: power
 
   - platform: template
     name: "SW Vol Up"
@@ -545,10 +683,10 @@ button:
             uint8_t century = time_val.year / 100;
             uint8_t year_high_bcd = dec_to_bcd(century);
             uint8_t year_low_bcd = dec_to_bcd(year_of_century);
-            
+
             uint8_t data_payload[] = {
               hour_bcd, minute_bcd, day_bcd, month_bcd, year_high_bcd, year_low_bcd
             };
-            
+
             id(b_can_bus).send_data(0x0C214024, true, false, std::vector<unsigned char>(data_payload, data_payload + sizeof(data_payload)));
             ESP_LOGI("canbus_sync_time", "Time sync CAN frame sent.");
